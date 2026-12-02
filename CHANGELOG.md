@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+### New Features (ENH)
+- Add `PdfReader.write_without_attachments` to export a document without the
+  embedded files whose SHA-256 digests match a given deny list
+
 ## Version 6.1.3, 2025-10-22
 
 ### Security (SEC)

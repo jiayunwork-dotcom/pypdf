@@ -1245,6 +1245,67 @@ class PdfReader(PdfDocCommon):
         interim[NameObject("/T")] = TextStringObject(name)
         return interim
 
+    def write_without_attachments(
+        self,
+        out: BytesIO,
+        deny_sha256: tuple[str, ...],
+    ) -> None:
+        """
+        Write a copy of the unencrypted source document without selected
+        embedded files.
+
+        Every attachment item (entries of the ``/Names``/``/EmbeddedFiles``
+        name tree, ``/FileAttachment`` annotations and document- or
+        page-level ``/AF`` associated files) whose file specification
+        dictionary references an embedded file stream with a SHA-256 digest
+        contained in ``deny_sha256`` is removed. Attachments with the same
+        name but different content are kept, while independent attachments
+        with matching content are removed as well. The embedded file streams
+        of removed attachments are not written, so they do not appear in the
+        cross-reference table of the resulting document.
+
+        The reader itself is not modified; it can be reused with a different
+        deny list.
+
+        Args:
+            out: An empty binary ``io.BytesIO`` instance that receives the
+                resulting PDF document. It is not written to if an error is
+                raised.
+            deny_sha256: A tuple of 64 character long lowercase hexadecimal
+                SHA-256 digests identifying the embedded files to remove.
+                An empty tuple means that no specific file is targeted and
+                hence nothing is removed.
+
+        Raises:
+            ValueError: If ``deny_sha256`` is not a tuple of properly
+                formatted SHA-256 digests, if ``out`` is not an empty
+                ``io.BytesIO``, or if the source document is encrypted.
+            PdfReadError: If an embedded file stream cannot be read or
+                decoded, or if a retained object still references an
+                embedded file stream selected for removal.
+
+        """
+        from ._attachment_removal import (  # noqa: PLC0415
+            strip_attachments,
+            validate_deny_sha256,
+        )
+        from ._writer import PdfWriter  # noqa: PLC0415
+
+        validate_deny_sha256(deny_sha256)
+        if not isinstance(out, BytesIO):
+            raise ValueError("out must be an io.BytesIO instance")
+        if out.tell() != 0 or out.getbuffer().nbytes != 0:
+            raise ValueError("out must be empty")
+        if self.is_encrypted:
+            raise ValueError("Cannot export an encrypted document")
+
+        writer = PdfWriter()
+        writer.clone_document_from_reader(self)
+        strip_attachments(writer, deny_sha256)
+        temporary = BytesIO()
+        writer.write_stream(temporary)
+        out.write(temporary.getvalue())
+
     def _repr_mimebundle_(
         self,
         include: Union[None, Iterable[str]] = None,

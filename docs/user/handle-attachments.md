@@ -90,6 +90,46 @@ if it exists. Deleting them as well would require us to know where this has
 been defined, which requires more complexity. For now, please consider looking
 for the corresponding definition yourself and delete it from the array.
 
+## Remove Attachments by Content Hash
+
+When sharing a PDF, you may want to strip selected embedded files while
+keeping every other part of the document intact.
+`PdfReader.write_without_attachments` exports a copy of the document in which
+every attachment whose decoded content matches one of the given SHA-256
+digests is removed. The digests identify files by their content, so an
+attachment is removed regardless of its display name, and even if the same
+file appears under several names or in several places:
+
+- the `/Names`/`/EmbeddedFiles` name tree (the document-level attachments),
+- `/FileAttachment` annotations on the pages,
+- document- and page-level `/AF` associated files.
+
+Attachments with the same name but different content are kept, while
+independently stored attachments with the same content are removed as well.
+The original document is not modified and the reader can be reused with a
+different deny list:
+
+```python
+import hashlib
+from io import BytesIO
+
+from pypdf import PdfReader
+
+reader = PdfReader("example.pdf")
+digest = hashlib.sha256(b"confidential payload").hexdigest()
+
+out = BytesIO()
+reader.write_without_attachments(out, deny_sha256=(digest,))
+with open("example-public.pdf", "wb") as fp:
+    fp.write(out.getvalue())
+```
+
+`deny_sha256` must be a tuple of 64 character lowercase hexadecimal SHA-256
+strings. An empty tuple means that no specific file is targeted, so the whole
+document is exported unchanged. The output must be an empty `io.BytesIO`; it
+stays empty if an error occurs. Encrypted documents are rejected with a
+`ValueError`.
+
 ### PDF/A compliance
 
 The following example shows how to add an attachment to a PDF/A-3B compliant document
