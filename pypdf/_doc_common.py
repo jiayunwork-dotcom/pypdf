@@ -53,6 +53,7 @@ from .constants import CatalogDictionary as CD
 from .constants import (
     CheckboxRadioButtonAttributes,
     GoToActionArguments,
+    InteractiveFormDictEntries,
     PagesAttributes,
     UserAccessPermissions,
 )
@@ -526,6 +527,8 @@ class PdfDocCommon:
         retval: Optional[dict[Any, Any]] = None,
         fileobj: Optional[Any] = None,
         stack: Optional[list[PdfObject]] = None,
+        *,
+        scoped_text_only: bool = False,
     ) -> Optional[dict[str, Any]]:
         """
         Extract field data if this PDF contains interactive form fields.
@@ -538,14 +541,28 @@ class PdfDocCommon:
             fileobj: A file object (usually a text file) to write
                 a report to on all interactive form fields found.
             stack: List of already parsed objects.
+            scoped_text_only: If ``True``, only text fields (``/FT == /Tx``)
+                are returned. Field names are the dotted concatenation of the
+                ``/T`` entries along the AcroForm field tree (from the top-level
+                ``/Fields`` entries down to the field); ``/TM`` is ignored.
+                A field with several widget annotations is reported once.
+                A cycle in the field tree or two different text fields sharing
+                the same scoped name raises :class:`ValueError`. If the document
+                has no text fields, an empty dictionary is returned.
 
         Returns:
             A dictionary where each key is a field name, and each
             value is a :class:`Field<pypdf.generic.Field>` object. By
             default, the mapping name is used for keys.
-            ``None`` if form data could not be located.
+            ``None`` if form data could not be located (legacy mode only).
 
         """
+        if scoped_text_only:
+            return {
+                name: Field(field)
+                for name, field in self._get_scoped_text_field_objects().items()
+            }
+
         field_attributes = FA.attributes_dict()
         field_attributes.update(CheckboxRadioButtonAttributes.attributes_dict())
         if retval is None:
@@ -569,6 +586,121 @@ class PdfDocCommon:
             # Tree is a field
             self._build_field(tree, retval, fileobj, field_attributes, stack)
         return retval
+
+    @staticmethod
+    def _scoped_name_segment(value: Any) -> str:
+        """Decode a single ``/T`` (partial field name) entry to ``str``."""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, bytes):
+            if value.startswith(b"\xfe\xff"):
+                return value[2:].decode("utf-16-be", errors="replace")
+            if value.startswith(b"\xff\xfe"):
+                return value[2:].decode("utf-16-le", errors="replace")
+            return value.decode("pdfdoc", errors="replace")
+        return str(value)
+
+    @staticmethod
+    def _field_object_identity(obj: DictionaryObject) -> tuple[Any, ...]:
+        """Stable identity key for a field-tree node (indirect or direct)."""
+        indirect_reference = getattr(obj, "indirect_reference", None)
+        if indirect_reference is not None:
+            return (
+                "indirect",
+                id(indirect_reference.pdf),
+                indirect_reference.idnum,
+                indirect_reference.generation,
+            )
+        return ("direct", id(obj))
+
+    def _get_scoped_text_field_objects(self) -> dict[str, DictionaryObject]:
+        """
+        Walk the AcroForm field tree and return the live text-field objects.
+
+        The mapping keys are the scoped names built from the ``/T`` entries of
+        the nodes on the path from the AcroForm ``/Fields`` array to the field
+        (dots separate segments). ``/TM`` is never consulted.
+
+        The same field object reached through several widgets/references is
+        listed once. A cycle in the ``/Kids`` graph or two *different* text
+        field objects with the same scoped name raises :class:`ValueError`.
+        """
+        result: dict[str, DictionaryObject] = {}
+        name_owners: dict[str, tuple[Any, ...]] = {}
+        visiting: set[tuple[Any, ...]] = set()
+        visited: set[tuple[Any, ...]] = set()
+
+        catalog = self.root_object
+        if CD.ACRO_FORM not in catalog:
+            return result
+        acroform = catalog[CD.ACRO_FORM]
+        if not isinstance(acroform, DictionaryObject):
+            return result
+        if InteractiveFormDictEntries.Fields not in acroform:
+            return result
+        fields_array = acroform.raw_get(InteractiveFormDictEntries.Fields)
+        if isinstance(fields_array, IndirectObject):
+            fields_array = fields_array.get_object()
+        if not isinstance(fields_array, ArrayObject):
+            return result
+
+        def _visit(
+            node_ref: Any,
+            parts: tuple[str, ...],
+            inherited_ft: Optional[str],
+        ) -> None:
+            node = node_ref.get_object() if isinstance(node_ref, IndirectObject) else node_ref
+            if not isinstance(node, DictionaryObject):
+                return
+            identity = self._field_object_identity(node)
+            if identity in visiting:
+                raise ValueError(
+                    "Cycle detected in the AcroForm field tree while building "
+                    "scoped text-field names"
+                )
+            if identity in visited:
+                # The same field/control object reached through another path:
+                # it is the same field and must only be listed once.
+                return
+            visiting.add(identity)
+            try:
+                current_parts = parts
+                has_t = "/T" in node
+                if has_t:
+                    segment = self._scoped_name_segment(node.raw_get("/T"))
+                    current_parts = (*parts, segment)
+                ft_value = node.raw_get(FA.FT) if FA.FT in node else None
+                if ft_value is not None:
+                    field_type = str(ft_value)
+                else:
+                    field_type = inherited_ft
+
+                # A named node carrying /FT == /Tx is a text field. Pure widget
+                # kids without their own /T are controls, not separate fields.
+                if has_t and field_type == "/Tx":
+                    scoped_name = ".".join(current_parts)
+                    owner = name_owners.get(scoped_name)
+                    if owner is not None and owner != identity:
+                        raise ValueError(
+                            f"Duplicate scoped text field name: {scoped_name!r} "
+                            "is used by more than one text field"
+                        )
+                    name_owners[scoped_name] = identity
+                    result[scoped_name] = node
+
+                kids = node.raw_get(FA.Kids) if FA.Kids in node else None
+                if isinstance(kids, IndirectObject):
+                    kids = kids.get_object()
+                if isinstance(kids, ArrayObject):
+                    for kid in kids:
+                        _visit(kid, current_parts, field_type)
+            finally:
+                visiting.discard(identity)
+                visited.add(identity)
+
+        for top_level_field in fields_array:
+            _visit(top_level_field, (), None)
+        return result
 
     def _get_qualified_field_name(self, parent: DictionaryObject) -> str:
         if "/TM" in parent:

@@ -41,6 +41,81 @@ parameter is `True` by default for legacy compatibility, but this flags the PDF
 processor to recompute the field's rendering, and may trigger a "save changes"
 dialog for users who open the generated PDF.
 
+## Restricted incremental filling of archive forms
+
+When an archived form must be filled without touching anything except the named
+text fields, `PdfWriter` supports a restricted incremental mode. The output is a
+byte-for-byte prefix of the original file followed by a small increment (the
+original bytes are always written first), so the original archive stays intact
+and every produced copy is independent.
+
+First discover the scoped text-field names. `get_fields(scoped_text_only=True)`
+returns only text fields (`/FT == /Tx`) as `Field` objects; keys are the dotted
+concatenation of the `/T` entries along the AcroForm field tree (for example
+`sender.city`), and `/TM` is ignored. A field with several widget annotations is
+reported once. A cycle in the field tree or two different text fields sharing a
+scoped name raises `ValueError`.
+
+```python
+from io import BytesIO
+from pypdf import PdfReader, PdfWriter
+
+source = "resources/FormTestFromOo.pdf"  # or resources/form_acrobatReader.pdf
+
+# Names are taken from the scoped text-field query.
+names = tuple(PdfReader(source).get_fields(scoped_text_only=True))
+# -> ("Text1", "Text2") for FormTestFromOo.pdf, ("foo",) for form_acrobatReader.pdf
+
+# The allowlist is a non-empty tuple of non-empty, unique strings, fixed at
+# construction; it requires incremental=True and an unencrypted source.
+writer = PdfWriter(source, incremental=True, form_allowlist=names)
+
+# The only sanctioned call form: all pages, string values, default flags and
+# flatten=False, auto_regenerate=None (the /NeedAppearances flag is unchanged).
+writer.update_page_form_field_values(
+    None,
+    {"Text1": "Archived name", "Text2": "Archive note"},
+    auto_regenerate=None,
+)
+
+out = BytesIO()          # always use a fresh, empty BytesIO
+writer.write(out)         # or writer.write_stream(out)
+copy_bytes = out.getvalue()
+
+# Reopening the copy shows the new /V values and regenerated /AP/N appearances
+# on every widget of the named fields.
+reader = PdfReader(BytesIO(copy_bytes))
+assert reader.get_fields(scoped_text_only=True)["Text1"]["/V"] == "Archived name"
+```
+
+The same writer can be filled and written repeatedly; each `BytesIO` copy
+contains the original bytes plus the current cumulative changes and earlier
+copies remain unchanged. Filling with no effective change writes only the
+original bytes.
+
+Restrictions enforced by the writer (all violations raise `ValueError`, and an
+invalid batch leaves the writer state untouched):
+
+* `form_allowlist` must be a non-empty tuple of non-empty unique `str` values;
+  it is fixed at construction and requires `incremental=True`; encrypted sources
+  are rejected.
+* In restricted mode `update_page_form_field_values` only accepts
+  `page=None`, default `flags` (`0`), `flatten=False` and
+  `auto_regenerate=None`; every key must belong to the allowlist and every value
+  must be a `str`.
+* Appearance streams are updated copy-on-write: a regenerated `/AP/N` is a new
+  object pointed to by that widget only, so other references to a shared
+  appearance stream keep their original content.
+* `writer.list_objects_in_increment()` lists exactly the new/modified objects
+  written by `write()`/`write_stream()` (cross-reference stream and trailer
+  structures excluded). If any object change outside the sanctioned fill
+  remains, all three entry points (`list_objects_in_increment()`, `write()`,
+  `write_stream()`) raise `ValueError`; for `write`/`write_stream` the output
+  stream stays empty. Revert the stray change and writing becomes possible
+  again.
+
+Omitting `form_allowlist` preserves the legacy behavior exactly.
+
 ## Some notes about form fields and annotations
 
 PDF forms have a dual-nature approach to the fields:

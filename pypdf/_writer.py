@@ -160,6 +160,18 @@ class PdfWriter(PdfDocCommon):
         full: If true, loads all the objects (always full if incremental = True).
             This parameter may allow loading large PDFs.
 
+        form_allowlist: Optional fixed tuple of non-empty, pairwise distinct
+            strings naming the scoped text fields (as returned by
+            :meth:`PdfReader.get_fields(scoped_text_only=True)
+            <pypdf.PdfReader.get_fields>`) that this writer is allowed to
+            fill. When given, ``incremental`` must be ``True`` and the source
+            must be unencrypted; the tuple is fixed at construction. The
+            restricted fill path only accepts
+            ``update_page_form_field_values(None, {name: str},
+            auto_regenerate=None)`` and audits the increment so that no object
+            change outside the sanctioned fill can be written. ``None`` (the
+            default) keeps the legacy unrestricted behavior.
+
     """
 
     def __init__(
@@ -168,10 +180,25 @@ class PdfWriter(PdfDocCommon):
         clone_from: Union[None, PdfReader, StrByteType, Path] = None,
         incremental: bool = False,
         full: bool = False,
+        form_allowlist: Optional[tuple[str, ...]] = None,
     ) -> None:
         self.incremental = incremental or full
         """
         Returns if the PdfWriter object has been started in incremental mode.
+        """
+
+        self._form_allowlist: Optional[tuple[str, ...]] = (
+            self._validate_form_allowlist(form_allowlist, incremental)
+        )
+        """
+        Fixed tuple of scoped text-field names that this restricted writer is
+        allowed to fill. ``None`` means the legacy, unrestricted behavior.
+        """
+
+        self._form_allowed_object_ids: set[int] = set()
+        """
+        Object numbers touched by sanctioned ``form_allowlist`` fill batches.
+        Used by the increment audit to reject any other object change.
         """
 
         self._objects: list[Optional[PdfObject]] = []
@@ -218,6 +245,11 @@ class PdfWriter(PdfDocCommon):
                 fileobj = PdfReader(fileobj)
             if not isinstance(fileobj, PdfReader):
                 raise PyPdfError("Invalid type for incremental mode")
+            if self._form_allowlist is not None and fileobj.is_encrypted:
+                raise ValueError(
+                    "form_allowlist restricted incremental writing only accepts "
+                    "unencrypted source PDFs"
+                )
             self._reader = fileobj  # prev content is in _reader.stream
             self._header = fileobj.pdf_header.encode()
             self._readonly = True  # TODO: to be analysed
@@ -293,6 +325,53 @@ class PdfWriter(PdfDocCommon):
                 self._ID[1] = ByteStringObject(self._ID[1].get_original_bytes())
 
     # for commonality
+    @staticmethod
+    def _validate_form_allowlist(
+        form_allowlist: Optional[tuple[str, ...]], incremental: bool
+    ) -> Optional[tuple[str, ...]]:
+        """
+        Validate the fixed ``form_allowlist`` constructor argument.
+
+        The allowlist is only meaningful together with incremental mode and
+        must be a non-empty tuple of non-empty, pairwise distinct strings.
+        """
+        if form_allowlist is None:
+            return None
+        if not incremental:
+            raise ValueError(
+                "form_allowlist requires incremental=True; restricted form "
+                "filling is only supported for incremental copies"
+            )
+        if not isinstance(form_allowlist, tuple):
+            raise ValueError(
+                "form_allowlist must be a tuple of non-empty unique strings"
+            )
+        if len(form_allowlist) == 0:
+            raise ValueError("form_allowlist must be a non-empty tuple")
+        seen: set[str] = set()
+        for name in form_allowlist:
+            if not isinstance(name, str) or len(name) == 0:
+                raise ValueError(
+                    "form_allowlist must contain only non-empty strings"
+                )
+            if name in seen:
+                raise ValueError(
+                    f"form_allowlist contains duplicate field name: {name!r}"
+                )
+            seen.add(name)
+        return tuple(form_allowlist)
+
+    @property
+    def form_allowlist(self) -> Optional[tuple[str, ...]]:
+        """
+        The fixed tuple of scoped text-field names allowed to be filled.
+
+        ``None`` when the writer was created without ``form_allowlist``
+        (legacy unrestricted behavior). The tuple is fixed at construction;
+        assigning to this property is not supported.
+        """
+        return self._form_allowlist
+
     @property
     def is_encrypted(self) -> bool:
         """
@@ -1049,15 +1128,154 @@ class PdfWriter(PdfDocCommon):
                 NameObject("/N")
             ] = self._add_object(dct)
         else:  # [/AP][/N] exists
-            n = annotation[AA.AP]["/N"].indirect_reference.idnum  # type: ignore
-            self._objects[n - 1] = dct
-            dct.indirect_reference = IndirectObject(n, 0, self)
+            ap_dict = cast(DictionaryObject, annotation[NameObject(AA.AP)])
+            if self._form_allowlist is not None:
+                # Restricted mode: never overwrite the existing normal
+                # appearance object in place, because it may be shared with
+                # other widgets/fields. Allocate a fresh appearance object and
+                # repoint only this widget's /AP/N to it.
+                ap_dict[NameObject("/N")] = self._add_object(dct)
+            else:
+                n = annotation[AA.AP]["/N"].indirect_reference.idnum  # type: ignore
+                self._objects[n - 1] = dct
+                dct.indirect_reference = IndirectObject(n, 0, self)
 
         if flatten:
             field_name = self._get_qualified_field_name(annotation)
             self._add_apstream_object(page, dct, field_name, _rct[0], _rct[1], font_res)
 
     FFBITS_NUL = FA.FfBits(0)
+
+    def _update_allowlisted_form_field_values(
+        self,
+        fields: Mapping[str, Any],
+        page: Union[PageObject, list[PageObject], None],
+        flags: FA.FfBits,
+        auto_regenerate: Optional[bool],
+        flatten: bool,
+    ) -> None:
+        """
+        Restricted counterpart of :meth:`update_page_form_field_values`.
+
+        Only the single sanctioned call form is accepted: all pages
+        (``page is None``), default ``flags`` (``0``), ``flatten=False`` and
+        ``auto_regenerate=None`` (the AcroForm ``/NeedAppearances`` flag is
+        left untouched). Every key must be one of the fixed
+        ``form_allowlist`` names and every value must be a ``str``. The whole
+        batch is validated before any object is modified.
+
+        Matching uses the scoped names produced by
+        :meth:`PdfDocCommon.get_fields(scoped_text_only=True)` (dotted ``/T``
+        chain, ``/TM`` ignored), so only the named text fields and the
+        appearance streams of their widgets are touched.
+        """
+        allowlist = self._form_allowlist
+        assert allowlist is not None, "restricted fill requires form_allowlist"
+
+        # --- enforce the exact sanctioned call shape ---------------------
+        if page is not None:
+            raise ValueError(
+                "With form_allowlist enabled, update_page_form_field_values "
+                "must be called with page=None to process all pages"
+            )
+        if flags != self.FFBITS_NUL:
+            raise ValueError(
+                "With form_allowlist enabled, flags must use the default value"
+            )
+        if flatten:
+            raise ValueError(
+                "With form_allowlist enabled, flatten must use the default "
+                "value False"
+            )
+        if auto_regenerate is not None:
+            raise ValueError(
+                "With form_allowlist enabled, auto_regenerate must be None so "
+                "that /NeedAppearances is not modified"
+            )
+        if not isinstance(fields, Mapping):
+            raise ValueError("fields must be a mapping of field names to text")
+
+        # --- validate the complete batch before mutating anything ---------
+        for name, value in fields.items():
+            if not isinstance(name, str) or name not in allowlist:
+                raise ValueError(
+                    f"Field name {name!r} is not part of the fixed "
+                    "form_allowlist"
+                )
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"Value for field {name!r} must be a string, got "
+                    f"{type(value).__name__}"
+                )
+
+        if len(fields) == 0:
+            return
+
+        # Snapshot the object graph so the objects touched by this batch can
+        # be recorded in the increment audit ledger.
+        before_hashes = [
+            obj.hash_bin() if obj is not None else 0 for obj in self._objects
+        ]
+        before_count = len(self._objects)
+
+        scoped_fields = self._get_scoped_text_field_objects()
+        identity_to_name: dict[tuple[Any, ...], str] = {
+            self._field_object_identity(field): name
+            for name, field in scoped_fields.items()
+        }
+        wanted = dict(fields)
+
+        for page_obj in self.pages:
+            if PG.ANNOTS not in page_obj:
+                continue
+            for annotation_ref in page_obj[PG.ANNOTS]:
+                annotation = (
+                    annotation_ref.get_object()
+                    if isinstance(annotation_ref, IndirectObject)
+                    else annotation_ref
+                )
+                if not isinstance(annotation, DictionaryObject):
+                    continue
+                if annotation.get("/Subtype", "") != "/Widget":
+                    continue
+
+                # Resolve the logical field dictionary owning this widget.
+                if "/FT" in annotation and "/T" in annotation:
+                    owner: Optional[DictionaryObject] = annotation
+                elif PG.PARENT in annotation:
+                    parent_ref = annotation.raw_get(PG.PARENT)
+                    owner = (
+                        parent_ref.get_object()
+                        if isinstance(parent_ref, IndirectObject)
+                        else parent_ref
+                    )
+                else:
+                    owner = None
+                if not isinstance(owner, DictionaryObject):
+                    continue
+
+                scoped_name = identity_to_name.get(
+                    self._field_object_identity(owner)
+                )
+                if scoped_name is None or scoped_name not in wanted:
+                    continue
+
+                text = wanted[scoped_name]
+                # Field /V (on the logical field dictionary).
+                owner[NameObject(FA.V)] = TextStringObject(text)
+                # Regenerate this widget's normal appearance stream. The
+                # restricted path uses copy-on-write so that an appearance
+                # object shared with other widgets/fields keeps its content.
+                self._update_field_annotation(
+                    page_obj, owner, annotation, flatten=False
+                )
+
+        touched_ids: set[int] = set()
+        for index, obj in enumerate(self._objects):
+            current_hash = obj.hash_bin() if obj is not None else 0
+            if index >= before_count or current_hash != before_hashes[index]:
+                touched_ids.add(index + 1)
+        self._form_allowed_object_ids.update(touched_ids)
 
     def update_page_form_field_values(
         self,
@@ -1097,6 +1315,12 @@ class PdfWriter(PdfDocCommon):
                 annotation itself.
 
         """
+        if self._form_allowlist is not None:
+            self._update_allowlisted_form_field_values(
+                fields, page, flags, auto_regenerate, flatten
+            )
+            return
+
         if CatalogDictionary.ACRO_FORM not in self._root_object:
             raise PyPdfError("No /AcroForm dictionary in PDF of PdfWriter Object")
         af = cast(DictionaryObject, self._root_object[CatalogDictionary.ACRO_FORM])
@@ -1440,9 +1664,13 @@ class PdfWriter(PdfDocCommon):
         self._resolve_links()
 
         if self.incremental:
+            # Compute (and, in form_allowlist mode, audit) the increment
+            # objects before writing anything to *stream*, so that a rejected
+            # write leaves the output stream empty.
+            increment_objects = self.list_objects_in_increment()
             self._reader.stream.seek(0)
             stream.write(self._reader.stream.read(-1))
-            if len(self.list_objects_in_increment()) > 0:
+            if len(increment_objects) > 0:
                 self._write_increment(stream)  # writes objs, xref stream and startxref
         else:
             object_positions, free_objects = self._write_pdf_structure(stream)
@@ -1470,6 +1698,11 @@ class PdfWriter(PdfDocCommon):
         if stream == "":
             raise ValueError(f"Output({stream=}) is empty.")
 
+        if self.incremental and self._form_allowlist is not None:
+            # Audit before opening/creating any output file so a rejected
+            # write leaves the destination untouched.
+            self.list_objects_in_increment()
+
         if isinstance(stream, (str, Path)):
             stream = FileIO(stream, "wb")
             my_file = True
@@ -1483,17 +1716,8 @@ class PdfWriter(PdfDocCommon):
 
         return my_file, stream
 
-    def list_objects_in_increment(self) -> list[IndirectObject]:
-        """
-        For analysis or debugging.
-        Provides the list of new or modified objects that will be written
-        in the increment.
-        Deleted objects will not be freed but will become orphans.
-
-        Returns:
-            List of new or modified IndirectObjects
-
-        """
+    def _list_changed_objects_in_increment(self) -> list[IndirectObject]:
+        """Raw list of new or modified objects versus the imported original."""
         original_hash_count = len(self._original_hash)
         return [
             cast(IndirectObject, obj).indirect_reference
@@ -1506,6 +1730,40 @@ class PdfWriter(PdfDocCommon):
                 )
             )
         ]
+
+    def list_objects_in_increment(self) -> list[IndirectObject]:
+        """
+        For analysis or debugging.
+        Provides the list of new or modified objects that will be written
+        in the increment.
+        Deleted objects will not be freed but will become orphans.
+
+        When the writer was constructed with a fixed ``form_allowlist``, the
+        list is audited: every listed object must have been touched by a
+        sanctioned allowlisted fill. If any other object change remains,
+        :class:`ValueError` is raised (the same guard used by
+        :meth:`write` and :meth:`write_stream`). The cross-reference stream
+        and trailer structures are not part of the returned list.
+
+        Returns:
+            List of new or modified IndirectObjects
+
+        """
+        changed_objects = self._list_changed_objects_in_increment()
+        if self._form_allowlist is not None:
+            unauthorized = [
+                ref
+                for ref in changed_objects
+                if ref.idnum not in self._form_allowed_object_ids
+            ]
+            if unauthorized:
+                ids = ", ".join(str(ref.idnum) for ref in unauthorized)
+                raise ValueError(
+                    "Increment contains object changes outside the sanctioned "
+                    f"form_allowlist fill (object id(s): {ids}). Revert those "
+                    "changes before writing."
+                )
+        return changed_objects
 
     def _write_increment(self, stream: StreamType) -> None:
         object_positions = {}
