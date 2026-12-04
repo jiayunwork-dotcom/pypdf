@@ -298,10 +298,16 @@ class PdfWriter(PdfDocCommon):
         """
         Read-only boolean property showing whether this PDF file is encrypted.
 
+        For a :class:`PdfWriter`, this is ``True`` once
+        :meth:`encrypt` has configured the standard security handler and
+        remains ``True`` if :meth:`encrypt` is called again to rotate the
+        passwords, algorithm or permissions.
+
         Note that this property, if true, will remain true even after the
-        :meth:`decrypt()<pypdf.PdfReader.decrypt>` method is called.
+        :meth:`decrypt()<pypdf.PdfReader.decrypt>` method is called on a
+        :class:`~pypdf.PdfReader`.
         """
-        return False
+        return self._encryption is not None
 
     @property
     def root_object(self) -> DictionaryObject:
@@ -1321,16 +1327,125 @@ class PdfWriter(PdfDocCommon):
             )
         # else: _info_obj = None done in clone_reader_document_root()
 
+        previous_id = self._ID
         try:
-            self._ID = cast(ArrayObject, reader._ID).clone(self)
+            cloned_id = cast(ArrayObject, reader._ID).clone(self)
         except AttributeError:
-            pass
+            cloned_id = None
+
+        if self._encryption is not None and previous_id is not None:
+            # The encryption key derivation is bound to the first file
+            # identifier that was in use when :meth:`encrypt` configured the
+            # writer. Cloning another source document only replaces the
+            # content (pages, metadata, ...); keep the writer's identifier
+            # so the /ID written to the trailer and the key used to encrypt
+            # stay paired, even when the two source documents have different
+            # identifiers.
+            self._ID = previous_id
+            self._normalize_file_identifiers()
+        elif cloned_id is not None:
+            self._ID = cloned_id
+            self._normalize_file_identifiers()
+        # else: keep the previous identifier (the reader had no /ID)
+
+        # clone_reader_document_root() rebuilt self._objects from the reader,
+        # which detaches the encryption dictionary previously added via
+        # encrypt(). Re-register the current dictionary so the output trailer
+        # references the object that is actually serialized (in plaintext).
+        self._ensure_encrypt_entry()
 
         if callable(after_page_append):
             for page in cast(
                 ArrayObject, cast(DictionaryObject, self._pages.get_object())["/Kids"]
             ):
                 after_page_append(page.get_object())
+
+    def _identifier_bytes(self, identifier: Any) -> bytes:
+        """
+        Return the raw bytes of a trailer ``/ID`` entry.
+
+        Algorithm 2 (computing an encryption key) hashes the first element of
+        the file identifier array as raw bytes. A :class:`TextStringObject`
+        can hold those bytes as a decoded ``str``; using
+        :attr:`TextStringObject.original_bytes` makes key derivation match
+        the identifier a :class:`PdfReader` reads back from the written file.
+        """
+        if isinstance(identifier, TextStringObject):
+            return identifier.original_bytes
+        if isinstance(identifier, bytes):
+            return bytes(identifier)
+        if isinstance(identifier, str):
+            return identifier.encode("latin-1", errors="replace")
+        return bytes(identifier)
+
+    def _normalize_file_identifiers(self) -> None:
+        """Convert every ``/ID`` entry to a byte string with its raw bytes."""
+        if not isinstance(self._ID, ArrayObject):
+            return
+        for index, identifier in enumerate(self._ID):
+            if isinstance(identifier, TextStringObject):
+                self._ID[index] = ByteStringObject(identifier.original_bytes)
+
+    def _ensure_encrypt_entry(self) -> None:
+        """
+        Ensure the current encryption dictionary is an indirect object in
+        ``self._objects``.
+
+        ``clone_document_from_reader`` rebuilds the object list and
+        :meth:`compress_identical_objects` can free unreferenced slots; in
+        both cases ``self._encrypt_entry`` may become detached even though
+        the trailer still points at its object number. Re-register it,
+        reusing the original slot when it is free, so that the written file
+        references the current encryption dictionary and the dictionary
+        itself is written without encryption.
+        """
+        entry = self._encrypt_entry
+        if entry is None:
+            return
+        reference = entry.indirect_reference
+        if reference is not None:
+            index = reference.idnum - 1
+            if 0 <= index < len(self._objects) and self._objects[index] is entry:
+                return
+            if (
+                0 <= index < len(self._objects)
+                and self._objects[index] is None
+            ):
+                # The slot was freed (e.g. by compress_identical_objects):
+                # keep the original object number and generation.
+                self._objects[index] = entry
+                entry.indirect_reference = IndirectObject(
+                    reference.idnum, reference.generation, self
+                )
+                return
+        # The object list was rebuilt around other content: append the
+        # encryption dictionary as a fresh indirect object.
+        entry.indirect_reference = None
+        self._add_object(entry)
+
+    def _place_encrypt_entry(self, entry: DictionaryObject) -> None:
+        """
+        Place a newly built encryption dictionary in the object tree.
+
+        Reuses the previous encryption dictionary's object number when its
+        slot still holds that dictionary or a free slot; otherwise appends a
+        new object.
+        """
+        old_entry = self._encrypt_entry
+        old_reference = (
+            old_entry.indirect_reference if old_entry is not None else None
+        )
+        if old_reference is not None:
+            index = old_reference.idnum - 1
+            if 0 <= index < len(self._objects):
+                slot = self._objects[index]
+                if slot is old_entry or slot is None:
+                    entry.indirect_reference = IndirectObject(
+                        old_reference.idnum, old_reference.generation, self
+                    )
+                    self._objects[index] = entry
+                    return
+        self._add_object(entry)
 
     def _compute_document_identifier(self) -> ByteStringObject:
         stream = BytesIO()
@@ -1357,6 +1472,7 @@ class PdfWriter(PdfDocCommon):
             id1 = self._compute_document_identifier()
             id2 = id1
         self._ID = ArrayObject((id1, id2))
+        self._normalize_file_identifiers()
 
     def encrypt(
         self,
@@ -1404,17 +1520,19 @@ class PdfWriter(PdfDocCommon):
             if not use_128bit:
                 alg = EncryptAlgorithm.RC4_40
         self.generate_file_identifiers()
-        assert self._ID
-        self._encryption = Encryption.make(alg, permissions_flag, self._ID[0])
-        # in case call `encrypt` again
-        entry = self._encryption.write_entry(user_password, owner_password)
-        if self._encrypt_entry:
-            # replace old encrypt_entry
-            assert self._encrypt_entry.indirect_reference is not None
-            entry.indirect_reference = self._encrypt_entry.indirect_reference
-            self._objects[entry.indirect_reference.idnum - 1] = entry
-        else:
-            self._add_object(entry)
+        assert self._ID is not None
+        self._normalize_file_identifiers()
+        # The key derivation and the trailer /ID must use the same raw bytes.
+        first_id_entry = self._identifier_bytes(self._ID[0])
+
+        # Build the new security handler and encryption dictionary before
+        # publishing the state. If anything raises here (e.g. an unsupported
+        # algorithm is rejected above, or the AES backend is missing), the
+        # previous configuration stays queryable and can still be written.
+        encryption = Encryption.make(alg, permissions_flag, first_id_entry)
+        entry = encryption.write_entry(user_password, owner_password)
+        self._place_encrypt_entry(entry)
+        self._encryption = encryption
         self._encrypt_entry = entry
 
     def _resolve_links(self) -> None:
@@ -1445,6 +1563,7 @@ class PdfWriter(PdfDocCommon):
             if len(self.list_objects_in_increment()) > 0:
                 self._write_increment(stream)  # writes objs, xref stream and startxref
         else:
+            self._ensure_encrypt_entry()
             object_positions, free_objects = self._write_pdf_structure(stream)
             xref_location = self._write_xref_table(
                 stream, object_positions, free_objects
@@ -1725,12 +1844,18 @@ class PdfWriter(PdfDocCommon):
         # _idnum_hash :dict[hash]=(1st_ind_obj,[other_indir_objs,...])
         self._idnum_hash = {}
         orphans = [True] * len(self._objects)
+        encrypt_entry = self._encrypt_entry
         # look for similar objects
         for idx, obj in enumerate(self._objects):
             if is_null_or_none(obj):
                 continue
             assert obj is not None, "mypy"  # mypy: TypeGuard of `is_null_or_none` does not help here.
             assert isinstance(obj.indirect_reference, IndirectObject)
+            if obj is encrypt_entry:
+                # The encryption dictionary is unique (random O/U/Perms
+                # values) and must never be merged with another object; it is
+                # kept alive explicitly via the orphan protection below.
+                continue
             h = obj.hash_value()
             if remove_identicals and h in self._idnum_hash:
                 self._idnum_hash[h][1].append(obj.indirect_reference)
@@ -1752,12 +1877,26 @@ class PdfWriter(PdfDocCommon):
         # remove orphans (if applicable)
         orphans[self.root_object.indirect_reference.idnum - 1] = False  # type: ignore
 
-        orphans[self._info.indirect_reference.idnum - 1] = False  # type: ignore
+        if self._info_obj is not None:
+            orphans[self._info_obj.indirect_reference.idnum - 1] = False  # type: ignore
 
         try:
             orphans[self._ID.indirect_reference.idnum - 1] = False  # type: ignore
         except AttributeError:
             pass
+
+        # The encryption dictionary is referenced only by the trailer (which
+        # is not an entry in self._objects), so the reference walk above
+        # cannot mark it. Re-register it in case the object list was rebuilt
+        # and keep its slot alive.
+        if encrypt_entry is not None:
+            self._ensure_encrypt_entry()
+            encrypt_reference = encrypt_entry.indirect_reference
+            if encrypt_reference is not None and (
+                0 <= encrypt_reference.idnum - 1 < len(orphans)
+            ):
+                orphans[encrypt_reference.idnum - 1] = False
+
         for i in compress(range(len(self._objects)), orphans):
             self._objects[i] = None
 
